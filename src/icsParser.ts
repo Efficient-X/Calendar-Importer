@@ -1,5 +1,6 @@
 import ICAL from "ical.js";
 import { DateTime } from "luxon";
+import { toDateTime } from "./dateUtils";
 import type { CalendarFeedSetting, CalendarTaskSyncSettings, NormalizedCalendarEvent, ParsedFeedResult, ParseWindow, SyncIssue } from "./types";
 
 const MAX_RECURRENCE_ITERATIONS = 25000;
@@ -183,15 +184,46 @@ function getEventRevisionTime(event: ICAL.Event): number {
 }
 
 function parseCalendarComponents(icsText: string): { calendarTimezone: string | undefined; vevents: ICAL.Component[] } {
+  assertCalendarStructure(icsText);
   const jcal: unknown = ICAL.parse(icsText);
   if (!Array.isArray(jcal)) {
     throw new Error("Parsed calendar did not contain a valid jCal component.");
   }
   const calendar = new ICAL.Component(jcal);
+  if (calendar.name !== "vcalendar") {
+    throw new Error("Parsed calendar is not a single VCALENDAR.");
+  }
   return {
     calendarTimezone: normalizeTimezoneId(stringValue(calendar.getFirstPropertyValue("x-wr-timezone"))),
     vevents: calendar.getAllSubcomponents("vevent"),
   };
+}
+
+// ICAL.parse checks nesting depth, but can silently accept mismatched END names.
+function assertCalendarStructure(icsText: string): void {
+  const components: string[] = [];
+  let calendarSeen = false;
+  for (const line of icsText.split(/\r\n|\n|\r/)) {
+    const boundary = /^(BEGIN|END):([A-Z0-9-]+)\s*$/i.exec(line);
+    if (!boundary) {
+      continue;
+    }
+    const name = boundary[2].toUpperCase();
+    if (boundary[1].toUpperCase() === "BEGIN") {
+      if (components.length === 0) {
+        if (calendarSeen || name !== "VCALENDAR") {
+          throw new Error("Expected one top-level VCALENDAR.");
+        }
+        calendarSeen = true;
+      }
+      components.push(name);
+    } else if (components.pop() !== name) {
+      throw new Error("Calendar has mismatched component boundaries.");
+    }
+  }
+  if (!calendarSeen || components.length > 0) {
+    throw new Error("Calendar has incomplete component boundaries.");
+  }
 }
 
 function normalizeCalendarComponents(
@@ -625,6 +657,9 @@ function expandRecurringEvent(
   try {
     const iterator = event.iterator();
     const masterDurationMs = Math.max(0, event.duration.toSeconds() * 1000);
+    const recurrenceWindow = event.startDate.isDate
+      ? asCalendarDateWindow(window, settings.timezone)
+      : window;
     let next: ICAL.Time | null;
     let inspected = 0;
     let included = 0;
@@ -636,10 +671,10 @@ function expandRecurringEvent(
       }
 
       const nextStart = icalTimeToDate(next, calendarTimezone);
-      if (nextStart >= window.end) {
+      if (nextStart >= recurrenceWindow.end) {
         break;
       }
-      if (nextStart < window.start && nextStart.getTime() + masterDurationMs <= window.start.getTime()) {
+      if (nextStart < recurrenceWindow.start && nextStart.getTime() + masterDurationMs <= recurrenceWindow.start.getTime()) {
         continue;
       }
       if (included++ >= MAX_RECURRENCE_OCCURRENCES) {
@@ -715,7 +750,7 @@ function normalizeEvent(
   calendarTimezone?: string,
 ): NormalizedCalendarEvent | null {
   if (!startTime) {
-    return null;
+    throw new Error("Event is missing DTSTART.");
   }
 
   const allDay = Boolean(startTime.isDate);
@@ -1020,7 +1055,7 @@ function appendIfIncluded(
 
   const exclusionReason = getEventExclusionReason(event, settings, window);
   if (exclusionReason) {
-    if (overlapsSyncWindow(event, window)) {
+    if (overlapsSyncWindow(event, event.allDay ? asCalendarDateWindow(window, settings.timezone) : window)) {
       reports.push(toSyncIssue(event, exclusionReason));
     }
     return;
@@ -1040,16 +1075,17 @@ export function getEventExclusionReason(
   if (event.status === "CANCELLED" && !settings.includeCancelledEvents) {
     return "it is marked as cancelled and cancelled events are turned off in Settings.";
   }
-  if (event.start >= window.end) {
-    return `it starts after the current sync window, which ends ${formatWindowDate(window.end)}.`;
+  const comparisonWindow = event.allDay ? asCalendarDateWindow(window, settings.timezone) : window;
+  if (event.start >= comparisonWindow.end) {
+    return `it starts after the current sync window, which ends ${formatWindowDate(window.end, settings.timezone)}.`;
   }
   if (!event.end || event.end.getTime() <= event.start.getTime()) {
-    return event.start < window.start
-      ? `it is before the current sync window, which starts ${formatWindowDate(window.start)}.`
+    return event.start < comparisonWindow.start
+      ? `it is before the current sync window, which starts ${formatWindowDate(window.start, settings.timezone)}.`
       : undefined;
   }
-  return event.end <= window.start
-    ? `it ended before the current sync window, which starts ${formatWindowDate(window.start)}.`
+  return event.end <= comparisonWindow.start
+    ? `it ended before the current sync window, which starts ${formatWindowDate(window.start, settings.timezone)}.`
     : undefined;
 }
 
@@ -1059,7 +1095,7 @@ function shouldIncludeEvent(event: NormalizedCalendarEvent, settings: CalendarTa
 
 function overlapsSyncWindow(event: NormalizedCalendarEvent, window: ParseWindow): boolean {
   const end = event.end && event.end.getTime() > event.start.getTime() ? event.end.getTime() : event.start.getTime();
-  return end > window.start.getTime() && event.start.getTime() < window.end.getTime();
+  return event.start < window.end && (event.start >= window.start || end > window.start.getTime());
 }
 
 function toSyncIssue(event: NormalizedCalendarEvent, reason: string): SyncIssue {
@@ -1075,8 +1111,18 @@ function toSyncIssue(event: NormalizedCalendarEvent, reason: string): SyncIssue 
   };
 }
 
-function formatWindowDate(date: Date): string {
-  return date.toISOString().slice(0, 10);
+// iCalendar DATE values are stored as UTC-midnight placeholders, not instants.
+// Project each configured-zone boundary onto the same date-only representation.
+function asCalendarDateWindow(window: ParseWindow, timezone: string): ParseWindow {
+  const dateOnly = (boundary: Date) => toDateTime(boundary, timezone)
+    .startOf("day")
+    .setZone("utc", { keepLocalTime: true })
+    .toJSDate();
+  return { start: dateOnly(window.start), end: dateOnly(window.end) };
+}
+
+function formatWindowDate(date: Date, timezone: string): string {
+  return toDateTime(date, timezone).toISODate() ?? date.toISOString().slice(0, 10);
 }
 
 function dedupeReports(reports: SyncIssue[]): SyncIssue[] {

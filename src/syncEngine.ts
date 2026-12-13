@@ -1,6 +1,6 @@
 import { App, normalizePath, requestUrl, TFile, TFolder } from "obsidian";
 import { DateTime } from "luxon";
-import { formatTemplatePath, getSyncWindow } from "./dateUtils";
+import { formatTemplatePath, getSyncWindow, toDateTime } from "./dateUtils";
 import { renderEventTask, resolveWikilinkFolderPath } from "./eventRenderer";
 import { sortEvents } from "./eventSorter";
 import { getEventFilterExclusionReason, parseIcsFeed } from "./icsParser";
@@ -238,6 +238,11 @@ export class CalendarTaskSyncEngine {
         return { events: [], filtered: 0, reports: [] };
       }
 
+      if (response.status === 206) {
+        errors.push(`${feed.name}: feed returned a partial response (${maskUrl(feed.url)}).`);
+        return { events: [], filtered: 0, reports: [] };
+      }
+
       const text = response.text;
       if (new TextEncoder().encode(text).byteLength > MAX_FEED_SIZE_BYTES) {
         errors.push(`${feed.name}: feed is larger than the 25 MB safety limit (${maskUrl(feed.url)}).`);
@@ -249,6 +254,11 @@ export class CalendarTaskSyncEngine {
       }
 
       const parsed = parseIcsFeed(text, feed, settings, window);
+      // A partial parse is useful for diagnostics, but never authoritative for removing tasks.
+      if (parsed.errors.length > 0) {
+        errors.push(...parsed.errors.map(redactSensitiveUrls));
+        return { events: [], filtered: 0, reports: [] };
+      }
       const reports = [...parsed.reports];
       const filteredEvents = parsed.events.filter((event) => {
         const reason = getEventFilterExclusionReason(event, feed);
@@ -376,7 +386,15 @@ export class CalendarTaskSyncEngine {
     filtered: number,
     reports: SyncIssue[],
   ): Promise<SyncChangeSummary> {
-    const eventsByPath = groupEventsByPath(events, settings);
+    // Tasks live on their start day. Overlap alone does not authorize rewriting
+    // the prior day's note. Filter individual events before grouping by path.
+    const windowStart = toDateTime(window.start, settings.timezone).toISODate()!;
+    const windowEnd = toDateTime(window.end, settings.timezone).toISODate()!;
+    const eventsInNoteWindow = events.filter((event) => {
+      const day = toDateTime(event.start, settings.timezone, event.allDay).toISODate();
+      return day !== null && day >= windowStart && day < windowEnd;
+    });
+    const eventsByPath = groupEventsByPath(eventsInNoteWindow, settings);
     const allPaths = new Set(eventsByPath.keys());
     const summary = emptySummary(filtered);
     const reportPath = this.resolveNotePath(new Date(), settings);
@@ -384,8 +402,8 @@ export class CalendarTaskSyncEngine {
       allPaths.add(reportPath);
     }
 
-    let cursor = DateTime.fromJSDate(window.start).setZone(settings.timezone || "local").startOf("day");
-    const end = DateTime.fromJSDate(window.end).setZone(settings.timezone || "local").startOf("day");
+    let cursor = toDateTime(window.start, settings.timezone).startOf("day");
+    const end = toDateTime(window.end, settings.timezone).startOf("day");
     while (cursor < end) {
       const path = this.resolveNotePath(cursor.toJSDate(), settings);
       const existing = this.app.vault.getAbstractFileByPath(path);
@@ -782,8 +800,8 @@ export class CalendarTaskSyncEngine {
 
     const window = getSyncWindow(settings.pastDays, settings.futureDays, settings.timezone);
     const paths = new Set<string>();
-    let cursor = DateTime.fromJSDate(window.start).setZone(settings.timezone || "local").startOf("day");
-    const end = DateTime.fromJSDate(window.end).setZone(settings.timezone || "local").startOf("day");
+    let cursor = toDateTime(window.start, settings.timezone).startOf("day");
+    const end = toDateTime(window.end, settings.timezone).startOf("day");
     while (cursor < end) {
       paths.add(this.resolveNotePath(cursor.toJSDate(), settings));
       cursor = cursor.plus({ days: 1 });
