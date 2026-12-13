@@ -159,6 +159,103 @@ describe("sync write safety", () => {
     expect(backups).toEqual([original]);
   });
 
+  it("keeps last-good tasks and cache through malformed and partial feeds, but accepts a valid empty feed", async () => {
+    const file = Object.assign(new TFile(), { path: DEFAULT_SETTINGS.calendarNotePath });
+    let content = "Personal notes\n\n## My Calendar Events\n";
+    const process = vi.fn(async (_file: TFile, update: (value: string) => string) => {
+      content = update(content);
+      return content;
+    });
+    const app = { vault: { getAbstractFileByPath: () => file, process } } as unknown as App;
+    const settings: CalendarTaskSyncSettings = {
+      ...DEFAULT_SETTINGS, timezone: "UTC", syncCache: {}, includeColorSwatch: false,
+      errorReportingEnabled: false,
+      feeds: [{ id: "work", name: "Work", url: "https://calendar.example/work.ics", enabled: true }],
+    };
+    const event = ["BEGIN:VEVENT", "UID:meeting", "SUMMARY:Keep this meeting", "DTSTART:20260716T090000Z", "END:VEVENT"];
+    const malformed = ["BEGIN:VEVENT", "UID:broken", "DTSTART:unparseable", "END:VEVENT"];
+    const noStart = ["BEGIN:VEVENT", "UID:missing-start", "SUMMARY:Missing DTSTART", "END:VEVENT"];
+    const ics = (lines: string[]) => ["BEGIN:VCALENDAR", "VERSION:2.0", ...lines, "END:VCALENDAR"].join("\r\n");
+    const engine = new CalendarTaskSyncEngine(app, () => settings);
+    mocks.requestUrl.mockResolvedValue({ status: 200, text: ics(event) });
+    expect((await engine.sync()).success).toBe(true);
+    expect(content).toContain("Keep this meeting");
+    const lastGoodContent = content;
+    const lastGoodCache = structuredClone(settings.syncCache);
+    expect(Object.keys(lastGoodCache)).toHaveLength(1);
+
+    for (const response of [
+      { status: 200, text: ics(malformed) },
+      { status: 200, text: ics(noStart) },
+      { status: 200, text: ics(event).replace("END:VEVENT", "END:VTODO") },
+      { status: 200, text: ics([...event.map((line) => line.replace("Keep this meeting", "Partial update")), ...malformed]) },
+      { status: 206, text: ics([]) },
+    ]) {
+      process.mockClear();
+      mocks.requestUrl.mockResolvedValue(response);
+      expect((await engine.sync()).success).toBe(false);
+      expect(process).not.toHaveBeenCalled();
+      expect(content).toBe(lastGoodContent);
+      expect(settings.syncCache).toEqual(lastGoodCache);
+    }
+
+    mocks.requestUrl.mockResolvedValue({ status: 200, text: ics([]) });
+    expect((await engine.sync()).success).toBe(true);
+    expect(content).not.toContain("Keep this meeting");
+    expect(content).toContain("Personal notes");
+    expect(settings.syncCache).toEqual({});
+  });
+
+  it.each([
+    { timezone: "America/New_York", now: "2026-11-01T12:00:00Z", day: "20261101", previous: "20261031",
+      next: "20261102", earlier: "20261101T033000Z", later: "20261101T050000Z" },
+    { timezone: "Pacific/Auckland", now: "2026-09-27T02:00:00Z", day: "20260927", previous: "20260926",
+      next: "20260928", earlier: "20260926T113000Z", later: "20260926T140000Z" },
+  ])("limits daily-note writes to configured dates in $timezone across DST", async ({ timezone, now, day, previous, next, earlier, later }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(now));
+    try {
+      const filePath = (date: string) => date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3.md");
+      const priorFile = Object.assign(new TFile(), { path: filePath(previous) });
+      const todayFile = Object.assign(new TFile(), { path: filePath(day) });
+      const priorContent = "Yesterday's personal and imported tasks must be left alone.\n";
+      const notes = new Map([[priorFile.path, priorContent], [todayFile.path, "Today's personal tasks.\n"]]);
+      const process = vi.fn(async (file: TFile, update: (value: string) => string) => {
+        const content = update(notes.get(file.path) ?? "");
+        notes.set(file.path, content);
+        return content;
+      });
+      const app = { vault: {
+        getAbstractFileByPath: (path: string) => [priorFile, todayFile].find((file) => file.path === path),
+        process,
+      } } as unknown as App;
+      const settings: CalendarTaskSyncSettings = {
+        ...DEFAULT_SETTINGS, timezone, useDailyNotes: true, includeAllDayEvents: true, pastDays: 0, futureDays: 0,
+        dailyNoteTemplate: "YYYY-MM-DD.md", errorReportingEnabled: false, syncCache: {}, includeColorSwatch: false,
+        feeds: [{ id: "work", name: "Work", url: "https://calendar.example/work.ics", enabled: true }],
+      };
+      mocks.requestUrl.mockResolvedValue({ status: 200, text: [
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:yesterday-only", "SUMMARY:Yesterday only", `DTSTART;VALUE=DATE:${previous}`, `DTEND;VALUE=DATE:${day}`, "END:VEVENT",
+        "BEGIN:VEVENT", "UID:overnight", "SUMMARY:Overnight event", `DTSTART:${earlier}`, `DTEND:${later}`, "END:VEVENT",
+        "BEGIN:VEVENT", "UID:daily", "SUMMARY:Daily all-day event", `DTSTART;VALUE=DATE:${previous}`, "RRULE:FREQ=DAILY;COUNT=3", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:holiday", "SUMMARY:Multi-day holiday", `DTSTART;VALUE=DATE:${previous}`, `DTEND;VALUE=DATE:${next}`, "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n") });
+      const result = await new CalendarTaskSyncEngine(app, () => settings).sync();
+      expect(result.success).toBe(true);
+      expect(process.mock.calls.map(([file]) => file.path)).toEqual([todayFile.path]);
+      expect(notes.get(priorFile.path)).toBe(priorContent);
+      expect(notes.get(todayFile.path)).toContain("Today's personal tasks");
+      expect(notes.get(todayFile.path)).toContain("Daily all-day event");
+      expect(notes.get(todayFile.path)).toContain("Multi-day holiday");
+      expect(notes.get(todayFile.path)).not.toContain("Yesterday only");
+      expect(notes.get(todayFile.path)).not.toContain("Overnight event");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not touch notes when a feed request fails", async () => {
     const process = vi.fn();
     const app = {
